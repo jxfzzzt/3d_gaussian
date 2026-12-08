@@ -1,9 +1,11 @@
 """Command line: build the model, look at it, inspect a file.
 
-    python -m gsflower build      [--quality 1.0] [--sh-degree 2] [--out out/lily.ply]
-    python -m gsflower render     out/lily.ply --view flower --azimuth 20 --elevation 15
-    python -m gsflower turntable  out/lily.ply --frames 72
-    python -m gsflower info       out/lily.ply
+    python -m gsflower build         [--quality 1.0] [--sh-degree 2] [--out out/lily.ply]
+    python -m gsflower render        out/lily.ply --view flower --azimuth 20 --elevation 15
+    python -m gsflower turntable     out/lily.ply --frames 72
+    python -m gsflower info          out/lily.ply
+    python -m gsflower mesh          [--detail 1.0] [--texture 2048] [--out out/lily.glb]
+    python -m gsflower preview-mesh  out/lily.glb --view flower
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import lily, shading
+from . import lily, mesh, meshview, shading
 from .cloud import GaussianCloud, rotmat_to_quat
 from .render import backdrop, composite, orbit, render
 
@@ -148,6 +150,42 @@ def cmd_turntable(args) -> None:
     _log(f"wrote {out}")
 
 
+def cmd_mesh(args) -> None:
+    started = time.time()
+    parts, anchors = lily.design(args.seed)
+    built = []
+    for i, part in enumerate(parts):
+        built.append(mesh.mesh_part(part, args.detail, args.texture))
+        if (i + 1) % 10 == 0 or i + 1 == len(parts):
+            _log(f"  {i + 1}/{len(parts)} parts meshed and textured ({time.time() - started:.0f}s)")
+    every = np.concatenate([m.positions for m in built])
+    views = {"plant": lily.whole(every.min(axis=0), every.max(axis=0)), **anchors}
+    views = {name: {"center": mesh.model_to_gltf(v["center"]), "radius": v["radius"] * mesh.METRE} for name, v in views.items()}
+    out = mesh.write_glb(args.out, built, views=views)
+    vertices, triangles = sum(len(m.positions) for m in built), sum(len(m.triangles) for m in built)
+    maps = sum(1 + (m.normal_map is not None) for m in built)
+    _log(f"wrote {out} ({out.stat().st_size / 1e6:.0f} MB): {len(built)} objects, {vertices:,} vertices, "
+         f"{triangles:,} triangles ({triangles // 2:,} quads), {maps} textures")
+
+
+def cmd_preview_mesh(args) -> None:
+    from PIL import Image
+
+    objects, extras = meshview.read_glb(args.glb)
+    meta = {"up": [0, 1, 0], "front": [0, 0, 1], "views": extras.get("views", {})}
+    if not meta["views"]:
+        every = np.concatenate([o["positions"] for o in objects])
+        meta["views"] = {"plant": lily.whole(every.min(axis=0), every.max(axis=0))}
+        args.view = "plant"
+    started = time.time()
+    cam = _camera(meta, args, args.azimuth)
+    color, coverage = meshview.draw(objects, cam, supersample=args.ss)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(composite(color, coverage, backdrop(cam.width, cam.height))).save(out)
+    _log(f"wrote {out} ({cam.width}x{cam.height}, {time.time() - started:.1f}s)")
+
+
 def cmd_info(args) -> None:
     cloud, meta = _load(Path(args.ply))
     lo, hi = cloud.xyz.min(axis=0), cloud.xyz.max(axis=0)
@@ -173,8 +211,8 @@ def main(argv=None) -> None:
     p.add_argument("--unit", type=float, default=0.01, help="scene units per millimetre")
     p.set_defaults(run=cmd_build)
 
-    def camera_options(p) -> None:
-        p.add_argument("ply")
+    def camera_options(p, what: str = "ply") -> None:
+        p.add_argument(what)
         p.add_argument("--view", default="flower", help="named place to look at (see `info`)")
         p.add_argument("--azimuth", type=float, default=0.0)
         p.add_argument("--elevation", type=float, default=12.0)
@@ -196,6 +234,18 @@ def main(argv=None) -> None:
     p.add_argument("--fps", type=int, default=24)
     p.add_argument("--workers", type=int, default=2, help="parallel renderers; each holds the whole model in memory")
     p.set_defaults(run=cmd_turntable, size=720, ss=1)
+
+    p = sub.add_parser("mesh", help="model the lily as a polygon mesh and write a .glb for Blender")
+    p.add_argument("--out", default="out/lily.glb")
+    p.add_argument("--detail", type=float, default=1.0, help="density of polygons; their number grows with its square")
+    p.add_argument("--texture", type=int, default=2048, help="size in pixels of the largest textures")
+    p.add_argument("--seed", type=int, default=7, help="the same seed gives the same individual as `build`")
+    p.set_defaults(run=cmd_mesh)
+
+    p = sub.add_parser("preview-mesh", help="draw a .glb written by `mesh`, read back from the file")
+    camera_options(p, "glb")
+    p.add_argument("--out", default="out/mesh_preview.png")
+    p.set_defaults(run=cmd_preview_mesh)
 
     p = sub.add_parser("info", help="describe a .ply")
     p.add_argument("ply")
